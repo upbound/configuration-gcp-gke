@@ -403,4 +403,96 @@ _items = [
         }
     }
 ]
+
+# Deletion ordering: once the ProviderConfigs and the resources they depend on
+# exist, the cluster, the node pool and the ProviderConfigs' credentials (service
+# account, key, IAM binding) are each guarded by both ProviderConfigs, so
+# in-cluster Releases / Objects are deleted first. Every observed resource gets
+# its own name, so each reference is shown to point at the right resource.
+_observedName = lambda resName: str -> str {
+    "configuration-gcp-gke-{}".format(resName.lower())
+}
+_withName = lambda res: any, resName: str -> any {
+    res | {
+        metadata = {
+            name = _observedName(resName)
+            namespace = "default"
+            annotations = {"crossplane.io/composition-resource-name" = resName}
+        }
+    }
+}
+_usedResources = [
+    {resName = "gkecluster", apiVersion = "container.gcp.m.upbound.io/v1beta1", kind = "Cluster"}
+    {resName = "node-pool", apiVersion = "container.gcp.m.upbound.io/v1beta1", kind = "NodePool"}
+    {resName = "serviceaccount", apiVersion = "cloudplatform.gcp.m.upbound.io/v1beta1", kind = "ServiceAccount"}
+    {resName = "serviceaccountkey", apiVersion = "cloudplatform.gcp.m.upbound.io/v1beta1", kind = "ServiceAccountKey"}
+    {resName = "projectiammember", apiVersion = "cloudplatform.gcp.m.upbound.io/v1beta1", kind = "ProjectIAMMember"}
+]
+_usingProviderConfigs = [
+    {resName = "providerConfigHelm", apiVersion = "helm.m.crossplane.io/v1beta1"}
+    {resName = "providerConfigKubernetes", apiVersion = "kubernetes.m.crossplane.io/v1alpha1"}
+]
+_baseObserved = {r.metadata.annotations["crossplane.io/composition-resource-name"] = r for r in _items[0].spec.observedResources}
+
+_items += [
+    metav1alpha1.CompositionTest {
+        metadata.name: "deletion-ordering-usages"
+        spec = {
+            compositionPath: "apis/gke/composition.yaml"
+            xrPath: "examples/gke-xr.yaml"
+            xrdPath: "apis/gke/definition.yaml"
+            timeoutSeconds: 60
+            validate: False
+            observedResources: [
+                _withName(_baseObserved["serviceaccount"], "serviceaccount")
+                _withName(_baseObserved["gkecluster"], "gkecluster")
+                _withName(_baseObserved["node-pool"], "node-pool")
+                _withName(cloudplatformv1beta1.ServiceAccountKey{
+                    spec.forProvider.serviceAccountIdSelector.matchControllerRef = True
+                }, "serviceaccountkey")
+                _withName(cloudplatformv1beta1.ProjectIAMMember{
+                    spec.forProvider = {
+                        role = "roles/container.admin"
+                        member = "serviceAccount:test-sa@test-project-123.iam.gserviceaccount.com"
+                        project = "test-project-123"
+                    }
+                }, "projectiammember")
+                _withName(helmv1beta1.ProviderConfig{
+                    spec.credentials.source = "Secret"
+                }, "providerConfigHelm")
+                _withName(kubernetesv1alpha1.ProviderConfig{
+                    spec.credentials.source = "Secret"
+                }, "providerConfigKubernetes")
+            ]
+            # Loop variables are not named `of` / `by`: KCL would resolve the
+            # unquoted spec keys below to them, and the assertion would then
+            # match a malformed Usage. The whole spec is asserted so no field
+            # can go missing unnoticed.
+            assertResources: [
+                {
+                    apiVersion = "protection.crossplane.io/v1beta1"
+                    kind = "Usage"
+                    metadata.annotations = {
+                        "crossplane.io/composition-resource-name" = "usage-{}-by-{}".format(used.resName, user.resName)
+                    }
+                    spec = {
+                        replayDeletion = True
+                        reason = "{} must stay until every in-cluster resource using {} is deleted".format(used.resName, user.resName)
+                        "of" = {
+                            apiVersion = used.apiVersion
+                            kind = used.kind
+                            resourceRef = {name = _observedName(used.resName)}
+                        }
+                        "by" = {
+                            apiVersion = user.apiVersion
+                            kind = "ProviderConfig"
+                            resourceRef = {name = _observedName(user.resName)}
+                        }
+                    }
+                }
+                for used in _usedResources for user in _usingProviderConfigs
+            ]
+        }
+    }
+]
 items = _items

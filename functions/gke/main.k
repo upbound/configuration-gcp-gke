@@ -330,4 +330,51 @@ _status_patch = {
     }
 }
 
-items = _base_items + _gke_items + [_status_patch]
+# Deletion ordering. Every Release / Object that runs in this cluster uses one
+# of the ProviderConfigs above, and a ProviderConfig can't be deleted while a
+# managed resource still uses it. Keeping the cluster (and with it the
+# kubeconfig in its connection secret), the node pool and the credentials the
+# ProviderConfigs authenticate with (the service account, the key secret and
+# its container.admin IAM binding) until both ProviderConfigs are gone
+# therefore lets every in-cluster resource uninstall first, whoever composed
+# it. Without this, the cluster goes first, those resources can no longer
+# connect and hang in deletion, and cloud resources their workloads created
+# (load balancers, disks) leak.
+_usageOf = [
+    {name = "gkecluster", apiVersion = "container.gcp.m.upbound.io/v1beta1", kind = "Cluster"}
+    {name = "node-pool", apiVersion = "container.gcp.m.upbound.io/v1beta1", kind = "NodePool"}
+    {name = "serviceaccount", apiVersion = "cloudplatform.gcp.m.upbound.io/v1beta1", kind = "ServiceAccount"}
+    {name = "serviceaccountkey", apiVersion = "cloudplatform.gcp.m.upbound.io/v1beta1", kind = "ServiceAccountKey"}
+    {name = "projectiammember", apiVersion = "cloudplatform.gcp.m.upbound.io/v1beta1", kind = "ProjectIAMMember"}
+]
+_usageBy = [
+    {name = "providerConfigHelm", apiVersion = "helm.m.crossplane.io/v1beta1", kind = "ProviderConfig"}
+    {name = "providerConfigKubernetes", apiVersion = "kubernetes.m.crossplane.io/v1alpha1", kind = "ProviderConfig"}
+]
+# The loop variables must not be named `of` / `by`: KCL resolves an unquoted
+# dict key that matches a variable in scope to that variable's value. The keys
+# are quoted for the same reason.
+_usage_items = [
+    {
+        apiVersion = "protection.crossplane.io/v1beta1"
+        kind = "Usage"
+        metadata = _metadata("usage-{}-by-{}".format(used.name, user.name))
+        spec = {
+            replayDeletion = True
+            reason = "{} must stay until every in-cluster resource using {} is deleted".format(used.name, user.name)
+            "of" = {
+                apiVersion = used.apiVersion
+                kind = used.kind
+                resourceRef = {name = _ocds[used.name].Resource.metadata.name}
+            }
+            "by" = {
+                apiVersion = user.apiVersion
+                kind = user.kind
+                resourceRef = {name = _ocds[user.name].Resource.metadata.name}
+            }
+        }
+    }
+    for used in _usageOf for user in _usageBy if used.name in _ocds and user.name in _ocds
+]
+
+items = _base_items + _gke_items + _usage_items + [_status_patch]
